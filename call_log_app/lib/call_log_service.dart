@@ -1,18 +1,106 @@
 import 'dart:async';
-// dart:convert not needed currently
-
+import 'dart:ui';
+import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:call_log/call_log.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:uuid/uuid.dart';
-import 'package:flutter/foundation.dart';
+import 'package:flutter_background_service/flutter_background_service.dart';
+import 'package:flutter_background_service_android/flutter_background_service_android.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:flutter/material.dart';
+import 'constants.dart';
 
 class CallLogService {
   late SupabaseClient _supabase;
   Timer? _autoSyncTimer;
+  Timer? _callLogCheckTimer;
   final int _autoSyncIntervalSeconds = 60; // auto-sync every 60s (adjustable)
   final String _deviceId = 'device_1';
   final String _syncMetaTable = 'sync_meta';
+  int? _lastKnownCallCount;
+
+  DateTime? _lastSyncTime;
+  int _lastSyncCount = 0;
+
+  // Callback for sync updates
+  Function? onSyncComplete;
+
+  // Background service initialization
+  static Future<void> initializeBackgroundService() async {
+    final service = FlutterBackgroundService();
+
+    await service.configure(
+      androidConfiguration: AndroidConfiguration(
+        onStart: backgroundCallback,
+        autoStart: true,
+        isForegroundMode: true,
+        notificationChannelId: 'call_sync_service',
+        initialNotificationTitle: 'Call Sync Service',
+        initialNotificationContent: 'Running in background',
+        foregroundServiceNotificationId: 888,
+      ),
+      iosConfiguration: IosConfiguration(
+        autoStart: true,
+        onForeground: backgroundCallback,
+        onBackground: onIosBackground,
+      ),
+    );
+  }
+
+  // Background callback for Android and iOS foreground
+  @pragma('vm:entry-point')
+  static Future<void> backgroundCallback(ServiceInstance service) async {
+    DartPluginRegistrant.ensureInitialized();
+
+    // Create instance and initialize
+    final callLogService = CallLogService();
+    await Supabase.initialize(
+      url: SupabaseConstants.supabaseUrl,
+      anonKey: SupabaseConstants.supabaseAnonKey,
+    );
+
+    service.on('stopService').listen((event) {
+      service.stopSelf();
+    });
+
+    // Start periodic check for new calls
+    Timer.periodic(const Duration(seconds: 30), (timer) async {
+      await callLogService.checkAndSyncNewCalls();
+    });
+  }
+
+  // iOS background handler
+  @pragma('vm:entry-point')
+  static bool onIosBackground(ServiceInstance service) {
+    WidgetsFlutterBinding.ensureInitialized();
+    return true;
+  }
+
+  // Check for new calls and sync if found
+  Future<void> checkAndSyncNewCalls() async {
+    try {
+      final logs = await readCallLogs();
+      if (logs == null) return;
+
+      final currentCount = logs.length;
+
+      // If this is first check, just store the count
+      if (_lastKnownCallCount == null) {
+        _lastKnownCallCount = currentCount;
+        return;
+      }
+
+      // If we have new calls
+      if (currentCount > _lastKnownCallCount!) {
+        debugPrint('New calls detected! Syncing...');
+        await uploadNewCallLogs();
+        _lastKnownCallCount = currentCount;
+      }
+    } catch (e) {
+      debugPrint('Error checking for new calls: $e');
+    }
+  }
 
   CallLogService() {
     _initSupabase();
@@ -56,20 +144,38 @@ class CallLogService {
         return 0;
       }
 
-      // Filter logs with timestamp greater than lastSyncedMs
+      // Get existing call logs from Supabase for this device
+      final existingLogs = await _supabase
+          .from('call_logs')
+          .select('number, timestamp, duration, call_type')
+          .eq('device_id', _deviceId);
+
+      // Create a Set of unique call identifiers from existing logs
+      final existingCallSet = Set<String>.from(
+        existingLogs.map(
+          (log) =>
+              '${log['number']}_${log['timestamp']}_${log['duration']}_${log['call_type']}',
+        ),
+      );
+
+      // Filter out duplicate calls
       final newLogs =
           callLogs.where((log) {
-            final ts = log.timestamp ?? 0;
-            return ts > lastSyncedMs;
+            // Create unique identifier for this call
+            final callId =
+                '${log.number}_${log.timestamp != null ? DateTime.fromMillisecondsSinceEpoch(log.timestamp!).toIso8601String() : ''}_${log.duration}_${_getCallTypeString(log.callType)}';
+
+            // Only include if it's not already in Supabase
+            return !existingCallSet.contains(callId);
           }).toList();
 
       if (newLogs.isEmpty) {
-        debugPrint('No new call logs since last sync.');
+        debugPrint('No new unique call logs to upload.');
         return 0;
       }
 
       debugPrint(
-        'Preparing to upload ${newLogs.length} new call logs to Supabase...',
+        'Preparing to upload ${newLogs.length} new unique call logs to Supabase...',
       );
 
       final List<Map<String, dynamic>> logsData =
@@ -100,6 +206,10 @@ class CallLogService {
           .map((e) => e.timestamp ?? 0)
           .reduce((a, b) => a > b ? a : b);
       await _updateLastSyncedTimestampMs(maxTs);
+
+      // Update sync info
+      _lastSyncTime = DateTime.now();
+      _lastSyncCount = logsData.length;
 
       debugPrint('Upload successful and last synced updated to $maxTs');
       return logsData.length;
@@ -147,13 +257,17 @@ class CallLogService {
   }
 
   /// Start automatic periodic syncing while the app is active.
-  void startAutoSync() {
+  void startAutoSync(Function? onSync) {
+    onSyncComplete = onSync;
     _autoSyncTimer?.cancel();
     _autoSyncTimer = Timer.periodic(
       Duration(seconds: _autoSyncIntervalSeconds),
       (timer) async {
         debugPrint('[AutoSync] Triggering automatic sync...');
-        await uploadNewCallLogs();
+        final syncedCount = await uploadNewCallLogs();
+        if (syncedCount > 0 && onSyncComplete != null) {
+          onSyncComplete!();
+        }
       },
     );
   }
@@ -300,6 +414,35 @@ class CallLogService {
         return 'answered_externally';
       default:
         return 'unknown';
+    }
+  }
+
+  // Get last sync info
+  DateTime? getLastSyncTime() => _lastSyncTime;
+  int getLastSyncCount() => _lastSyncCount;
+
+  // Get latest call log stats
+  Future<Map<String, dynamic>> getCallLogStats() async {
+    try {
+      final logs = await readCallLogs();
+      if (logs == null || logs.isEmpty) {
+        return {'total': 0, 'latest': null, 'missed': 0};
+      }
+
+      // Sort by timestamp descending
+      logs.sort((a, b) => (b.timestamp ?? 0).compareTo(a.timestamp ?? 0));
+
+      return {
+        'total': logs.length,
+        'latest':
+            logs.first.timestamp != null
+                ? DateTime.fromMillisecondsSinceEpoch(logs.first.timestamp!)
+                : null,
+        'missed': logs.where((log) => log.callType == CallType.missed).length,
+      };
+    } catch (e) {
+      debugPrint('Error getting call log stats: $e');
+      return {'total': 0, 'latest': null, 'missed': 0};
     }
   }
 }
