@@ -5,25 +5,12 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:url_launcher/url_launcher.dart';
-import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'constants.dart';
 import 'call_log_service.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-
-  // Initialize notification channel for background service
-  if (Platform.isAndroid) {
-    final FlutterLocalNotificationsPlugin flutterLocalNotificationsPlugin =
-        FlutterLocalNotificationsPlugin();
-
-    const androidSettings = AndroidInitializationSettings(
-      '@mipmap/ic_launcher',
-    );
-    const initSettings = InitializationSettings(android: androidSettings);
-
-    await flutterLocalNotificationsPlugin.initialize(initSettings);
-  }
 
   // Initialize background service
   try {
@@ -32,15 +19,6 @@ void main() async {
   } catch (e) {
     debugPrint('Error initializing background service: $e');
   }
-
-  // Wait until after widget tree is built to request permissions
-  WidgetsBinding.instance.addPostFrameCallback((_) async {
-    if (Platform.isAndroid) {
-      final callLogService = CallLogService();
-      final hasPermission = await callLogService.requestPermission();
-      debugPrint('Call log permission status: $hasPermission');
-    }
-  });
 
   // Initialize Supabase
   debugPrint(
@@ -58,6 +36,15 @@ void main() async {
   } catch (e) {
     debugPrint('Error initializing Supabase client: $e');
   }
+
+  // Wait until after widget tree is built to request permissions
+  WidgetsBinding.instance.addPostFrameCallback((_) async {
+    if (Platform.isAndroid) {
+      final callLogService = CallLogService();
+      final hasPermission = await callLogService.requestPermission();
+      debugPrint('Call log permission status: $hasPermission');
+    }
+  });
 
   runApp(const MyApp());
 }
@@ -604,10 +591,36 @@ class _BlankScreenState extends State<BlankScreen> {
                               useHybridComposition: true,
                               allowUniversalAccessFromFileURLs: true,
                               javaScriptEnabled: true,
+                              useShouldOverrideUrlLoading: true,
+                              mediaPlaybackRequiresUserGesture: false,
                             ),
                             onWebViewCreated: (controller) {
                               _webViewController = controller;
                               debugPrint('[WebView] onWebViewCreated');
+
+                              // Add JavaScript handler for phone calls
+                              controller.addJavaScriptHandler(
+                                handlerName: 'makePhoneCall',
+                                callback: (args) async {
+                                  if (args.isNotEmpty) {
+                                    final phoneNumber = args[0].toString();
+                                    try {
+                                      final uri = Uri(
+                                        scheme: 'tel',
+                                        path: phoneNumber,
+                                      );
+                                      await launchUrl(
+                                        uri,
+                                        mode: LaunchMode.externalApplication,
+                                      );
+                                    } catch (e) {
+                                      debugPrint(
+                                        'Error launching phone call: $e',
+                                      );
+                                    }
+                                  }
+                                },
+                              );
                             },
                             shouldOverrideUrlLoading: (
                               controller,
@@ -620,18 +633,48 @@ class _BlankScreenState extends State<BlankScreen> {
 
                               if (uri.scheme == 'tel') {
                                 try {
+                                  // Extract phone number and clean it
+                                  final phoneNumber = uri.path.replaceAll(
+                                    RegExp(r'[^\d+]'),
+                                    '',
+                                  );
+
+                                  // Check if we have permission to make phone calls
+                                  final status = await Permission.phone.status;
+                                  if (!status.isGranted) {
+                                    final result =
+                                        await Permission.phone.request();
+                                    if (!result.isGranted) {
+                                      throw 'Phone permission denied';
+                                    }
+                                  }
+
                                   // Auto-launch dialer with the number
+                                  final canLaunch = await canLaunchUrl(uri);
+                                  if (!canLaunch) {
+                                    throw 'Could not launch dialer';
+                                  }
+
                                   await launchUrl(
                                     uri,
                                     mode: LaunchMode.externalApplication,
-                                    // Force launch without confirmation
-                                    webOnlyWindowName: '_self',
                                   );
+
                                   if (mounted) {
                                     ScaffoldMessenger.of(context).showSnackBar(
                                       SnackBar(
-                                        content: Text('Calling ${uri.path}...'),
+                                        content: Row(
+                                          children: [
+                                            const Icon(
+                                              Icons.phone,
+                                              color: Colors.white,
+                                            ),
+                                            const SizedBox(width: 8),
+                                            Text('Calling $phoneNumber...'),
+                                          ],
+                                        ),
                                         duration: const Duration(seconds: 2),
+                                        backgroundColor: Colors.green,
                                       ),
                                     );
                                   }
@@ -643,10 +686,29 @@ class _BlankScreenState extends State<BlankScreen> {
                                   if (mounted) {
                                     ScaffoldMessenger.of(context).showSnackBar(
                                       SnackBar(
-                                        content: Text(
-                                          'Could not initiate call: $e',
+                                        content: Row(
+                                          children: [
+                                            const Icon(
+                                              Icons.error,
+                                              color: Colors.white,
+                                            ),
+                                            const SizedBox(width: 8),
+                                            Expanded(
+                                              child: Text(
+                                                'Could not initiate call: ${e.toString()}',
+                                              ),
+                                            ),
+                                          ],
                                         ),
                                         backgroundColor: Colors.red,
+                                        duration: const Duration(seconds: 4),
+                                        action: SnackBarAction(
+                                          label: 'Settings',
+                                          onPressed: () {
+                                            openAppSettings();
+                                          },
+                                          textColor: Colors.white,
+                                        ),
                                       ),
                                     );
                                   }
